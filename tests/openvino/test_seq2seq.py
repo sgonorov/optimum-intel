@@ -86,6 +86,7 @@ from optimum.intel.openvino.modeling_visual_language import (
     MODEL_TYPE_TO_CLS_MAPPING,
     SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING,
     _OVLfm3OmniForCausalLM,
+    _OVMiniCPMOForCausalLM,
     _OVQwen3OmniMoeForCausalLM,
 )
 from optimum.intel.pipelines import pipeline as optimum_pipeline
@@ -1044,6 +1045,15 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
 
         del transformers_model, ov_model
         gc.collect()
+
+    @parameterized.expand([("2.6", "(<image>./</image>)"), ("4.5", "<image>./</image>")])
+    def test_minicpmo_image_placeholder(self, version, image_tag):
+        processor = MagicMock()
+        _OVMiniCPMOForCausalLM.preprocess_inputs(
+            text="Describe", image=self.IMAGE, processor=processor, config=PretrainedConfig(version=version)
+        )
+        messages = processor.tokenizer.apply_chat_template.call_args.args[0]
+        self.assertEqual(messages, [{"role": "user", "content": f"{image_tag}\nDescribe"}])
 
     @parameterized.expand(
         ["llava", "llava_next", "llava_next_video", "llava_next_mistral"]
