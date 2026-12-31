@@ -3606,3 +3606,62 @@ class Qwen4ExpMTPDummyInputGenerator(DummyInputGenerator):
             for _ in range(num_layers):
                 cache_params.append(random_float((batch, 2 * _qwen4_exp_rotary_dim(config, head_dim))))
         return cache_params
+
+
+class DummyMiniCPMOSpeechInputGenerator(DummyInputGenerator):
+    """
+    Generates the inputs of the MiniCPM-o speech submodels: the audio encoder, the TTS projector and the vocoder (flow
+    matching encoder and estimator, HiFT).
+    """
+
+    SUPPORTED_INPUT_NAMES = (
+        "input_features",
+        "audio_feature_lens",
+        "hidden_states",
+        "token",
+        "embedding",
+        "x",
+        "mask",
+        "mu",
+        "t",
+        "spks",
+        "cond",
+        "speech_feat",
+    )
+
+    # Arbitrary lengths, all the corresponding axes are dynamic.
+    NUM_MEL_FRAMES = 120
+    NUM_TOKENS = 17
+    # The flow estimator runs the conditional and the unconditional (classifier free guidance) pass as one batch.
+    CFG_BATCH_SIZE = 2
+
+    def __init__(self, task: str, normalized_config: NormalizedVisionConfig, **kwargs):
+        config = normalized_config.config
+        self.num_audio_mel_bins = config.audio_config.num_mel_bins
+        tts_config = getattr(config, "tts_config", None)
+        self.llm_dim = tts_config.llm_dim if tts_config is not None else None
+        # dimensions of the vocoder, saved in the config at export time
+        self.vocoder = getattr(config, "speech_config", None) or {}
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        import torch
+
+        if input_name == "input_features":
+            return torch.randn(1, self.num_audio_mel_bins, self.NUM_MEL_FRAMES)
+        if input_name == "audio_feature_lens":
+            return torch.tensor([self.NUM_MEL_FRAMES])
+        if input_name == "hidden_states":
+            return torch.randn(1, self.NUM_TOKENS, self.llm_dim)
+        if input_name == "token":
+            return torch.randint(0, self.vocoder["vocab_size"], (1, self.NUM_TOKENS))
+        if input_name == "embedding":
+            return torch.randn(1, self.vocoder["spk_embed_dim"])
+        if input_name == "speech_feat":
+            return torch.randn(1, self.vocoder["num_mels"], self.NUM_MEL_FRAMES)
+        if input_name == "mask":
+            return torch.ones(self.CFG_BATCH_SIZE, 1, self.NUM_MEL_FRAMES)
+        if input_name == "t":
+            return torch.rand(self.CFG_BATCH_SIZE)
+        if input_name == "spks":
+            return torch.randn(self.CFG_BATCH_SIZE, self.vocoder["num_mels"])
+        return torch.randn(self.CFG_BATCH_SIZE, self.vocoder["num_mels"], self.NUM_MEL_FRAMES)

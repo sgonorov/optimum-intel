@@ -17,7 +17,7 @@ import enum
 import functools
 import logging
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
@@ -65,6 +65,7 @@ from optimum.exporters.openvino.input_generators import (
     DummyLfm3AudioInputGenerator,
     DummyLfm3VlInputGenerator,
     DummyLLavaMultiModalProjectorInputGenerator,
+    DummyMiniCPMOSpeechInputGenerator,
     DummyMiniCPMV4_6VisionInputGenerator,
     DummyMiniCPMV4_7LMInputGenerator,
     DummyMiniCPMV4_7VisionInputGenerator,
@@ -212,6 +213,7 @@ from optimum.exporters.openvino.model_patcher import (
     MiniCPM3Patcher,
     MiniCPM5MoeModelPatcher,
     MiniCPMModelPatcher,
+    MiniCPMOLanguageModelPatcher,
     MiniCPMV4_6VisionEmbeddingsModelPatcher,
     MiniCPMV4_7LanguageModelPatcher,
     MiniCPMV4_7VisionEmbeddingsModule,
@@ -3935,10 +3937,325 @@ class MiniCPMVOpenVINOConfig(BaseVLMOpenVINOConfig):
         return super().patch_model_for_export(model, model_kwargs)
 
 
+class MiniCPMOSpeechConfigBehavior(str, enum.Enum):
+    """
+    Sub-graphs exported for the speech input and output of MiniCPM-o 4.5, on top of the MiniCPM-V ones. Paths are
+    relative to the remote code `MiniCPMO` model; the vocoder is `stepaudio2` with the weights in `assets/token2wav`.
+    """
+
+    AUDIO_ENCODER = "audio_encoder"  # apm + audio_projection_layer + audio_avg_pooler
+    TTS = "tts"  # tts.model + tts.head_code, a stateful causal language model over audio codes
+    TTS_TEXT_EMBEDDINGS = "tts_text_embeddings"  # tts.emb_text
+    TTS_AUDIO_EMBEDDINGS = "tts_audio_embeddings"  # tts.emb_code
+    TTS_PROJECTOR = "tts_projector"  # tts.projector_semantic, applied to the language model hidden states
+    FLOW_ENCODER = "flow_encoder"  # flow matching encoder of the vocoder
+    FLOW_ESTIMATOR = "flow_estimator"  # one solver step of the flow matching decoder of the vocoder
+    HIFT = "hift"  # mel spectrogram to the spectrum of the waveform, the inverse STFT runs outside of the graph
+
+
+def _make_minicpmo_audio_encoder(model):
+    """Speech encoder, projector and pooling of MiniCPM-o as one module, see `MiniCPMO.get_audio_embedding`."""
+    import torch
+
+    class _MiniCPMOAudioEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.apm = model.apm
+            self.projection = model.audio_projection_layer
+            self.pooler = model.audio_avg_pooler
+            self.chunk_size = int(model.config.audio_chunk_length * 50)
+            self.config = model.config
+
+        def forward(self, input_features, audio_feature_lens):
+            positions = torch.arange((input_features.shape[2] - 1) // 2 + 1)
+            # attention is limited to the chunk of a frame and the chunks before it, padding is masked
+            chunk_end = (positions // self.chunk_size + 1) * self.chunk_size
+            masked = (positions[None, :] >= chunk_end[:, None])[None] | (
+                positions[None, :] >= audio_feature_lens[:, None]
+            )[:, None, :]
+            attention_mask = torch.zeros_like(masked, dtype=input_features.dtype).masked_fill(masked, float("-inf"))
+            hidden_states = self.apm(input_features, attention_mask=attention_mask[:, None], return_dict=True)
+            embeds = self.projection(hidden_states.last_hidden_state)
+            return self.pooler(embeds.transpose(1, 2)).transpose(1, 2)
+
+    return _MiniCPMOAudioEncoder()
+
+
+def _make_minicpmo_tts_projector(tts):
+    """Projects the language model hidden states into the TTS embedding space."""
+    import torch
+
+    class _MiniCPMOTTSProjector(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projector = tts.projector_semantic
+            self.normalize = tts.config.normalize_projected_hidden
+            self.config = tts.config
+
+        def forward(self, hidden_states):
+            hidden_states = self.projector(hidden_states)
+            if self.normalize:
+                hidden_states = torch.nn.functional.normalize(hidden_states, p=2, dim=-1)
+            return hidden_states
+
+    return _MiniCPMOTTSProjector()
+
+
+def _make_minicpmo_tts_language_model(tts):
+    """The TTS as a plain causal language model: the decoder of the TTS with its audio code head as `lm_head`."""
+    import torch
+    from transformers import LlamaForCausalLM
+
+    config = copy.deepcopy(tts.model.config)
+    config.vocab_size = tts.num_audio_tokens
+    config._attn_implementation = "sdpa"
+    language_model = LlamaForCausalLM(config)
+    tts.model.config._attn_implementation = "sdpa"
+    language_model.model = tts.model
+    # the head is weight normalized, the identity input gives the effective weight
+    head = tts.head_code[0]
+    with torch.no_grad():
+        weight = head(torch.eye(config.hidden_size, dtype=next(head.parameters()).dtype)).T
+    language_model.lm_head.weight = torch.nn.Parameter(weight.contiguous(), requires_grad=False)
+    return language_model.to(weight.dtype).eval()
+
+
+def _make_minicpmo_flow_encoder(flow):
+    """Speech codes (prompt and generated) and speaker embedding to the condition of the flow matching decoder."""
+    import torch
+
+    class _MiniCPMOFlowEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.flow = flow
+
+        def forward(self, token, embedding):
+            spks = self.flow.spk_embed_affine_layer(torch.nn.functional.normalize(embedding, dim=1))
+            token_len = torch.ones_like(token[:, 0]) * token.shape[1]
+            hidden_states, _ = self.flow.encoder(self.flow.input_embedding(token.clamp(min=0)), token_len)
+            return self.flow.encoder_proj(hidden_states), spks
+
+    return _MiniCPMOFlowEncoder()
+
+
+def _make_minicpmo_hift(hift):
+    """HiFT up to the inverse STFT: returns the magnitude and phase of the waveform spectrum."""
+    import torch
+
+    class _MiniCPMOHiFT(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hift = hift
+            # reuse the forward of the vocoder, only the inverse STFT and the clipping after it are left out
+            self.hift._istft = lambda magnitude, phase: torch.cat([magnitude, phase], dim=1)
+            self.hift.audio_limit = float("inf")
+
+        def forward(self, speech_feat):
+            interpolate = torch.nn.functional.interpolate
+
+            def interpolate_by_size(input, size=None, scale_factor=None, *args, **kwargs):
+                # OpenVINO computes the length of an input downsampled by a fractional factor in single
+                # precision, which loses a frame for long inputs, so the length is passed instead
+                if scale_factor is not None and scale_factor < 1:
+                    size, scale_factor = input.shape[-1] // round(1 / scale_factor), None
+                return interpolate(input, size, scale_factor, *args, **kwargs)
+
+            torch.nn.functional.interpolate = interpolate_by_size
+            try:
+                return self.hift(speech_feat)[0]
+            finally:
+                torch.nn.functional.interpolate = interpolate
+
+    return _MiniCPMOHiFT()
+
+
 @register_in_tasks_manager("minicpmo", *["image-text-to-text"], library_name="transformers")
 class MiniCPMOOpenVINOConfig(MiniCPMVOpenVINOConfig):
+    """
+    MiniCPM-o: MiniCPM-V with speech. For version 4.5 the speech encoder, the separate TTS model and its vocoder are
+    exported too, older versions are exported as a vision language model.
+    """
+
     MIN_TRANSFORMERS_VERSION = "4.51.0"
     MAX_TRANSFORMERS_VERSION = "4.51.3"
+
+    _SPEECH_INPUTS = {
+        MiniCPMOSpeechConfigBehavior.AUDIO_ENCODER: {
+            "input_features": {0: "batch_size", 2: "num_frames"},
+            "audio_feature_lens": {0: "batch_size"},
+        },
+        MiniCPMOSpeechConfigBehavior.TTS_PROJECTOR: {"hidden_states": {0: "batch_size", 1: "sequence_length"}},
+        MiniCPMOSpeechConfigBehavior.FLOW_ENCODER: {
+            "token": {0: "batch_size", 1: "num_tokens"},
+            "embedding": {0: "batch_size"},
+        },
+        MiniCPMOSpeechConfigBehavior.FLOW_ESTIMATOR: {
+            "x": {0: "batch_size", 2: "num_frames"},
+            "mask": {0: "batch_size", 2: "num_frames"},
+            "mu": {0: "batch_size", 2: "num_frames"},
+            "t": {0: "batch_size"},
+            "spks": {0: "batch_size"},
+            "cond": {0: "batch_size", 2: "num_frames"},
+        },
+        MiniCPMOSpeechConfigBehavior.HIFT: {"speech_feat": {0: "batch_size", 2: "num_frames"}},
+    }
+    _SPEECH_OUTPUTS = {
+        MiniCPMOSpeechConfigBehavior.AUDIO_ENCODER: {"last_hidden_state": {0: "batch_size", 1: "num_audio_tokens"}},
+        MiniCPMOSpeechConfigBehavior.TTS_PROJECTOR: {"last_hidden_state": {0: "batch_size", 1: "sequence_length"}},
+        MiniCPMOSpeechConfigBehavior.FLOW_ENCODER: {
+            "hidden_states": {0: "batch_size", 1: "num_frames"},
+            "spks": {0: "batch_size"},
+        },
+        MiniCPMOSpeechConfigBehavior.FLOW_ESTIMATOR: {"velocity": {0: "batch_size", 2: "num_frames"}},
+        MiniCPMOSpeechConfigBehavior.HIFT: {"spectrum": {0: "batch_size", 2: "num_frames"}},
+    }
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: MiniCPMVConfigBehavior = MiniCPMVConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        self.has_audio_input, self.has_speech_output = self.speech_support(config)
+        self.SUPPORTED_BEHAVIORS = list(MiniCPMVOpenVINOConfig.SUPPORTED_BEHAVIORS)
+        if self.has_audio_input:
+            self.SUPPORTED_BEHAVIORS.append(MiniCPMOSpeechConfigBehavior.AUDIO_ENCODER.value)
+        if self.has_speech_output:
+            self.SUPPORTED_BEHAVIORS += [
+                b.value for b in MiniCPMOSpeechConfigBehavior if b != MiniCPMOSpeechConfigBehavior.AUDIO_ENCODER
+            ]
+        if isinstance(behavior, MiniCPMOSpeechConfigBehavior):
+            self.DUMMY_INPUT_GENERATOR_CLASSES = (DummyMiniCPMOSpeechInputGenerator,)
+        # the vocoder integrates the pitch over the whole reply, fp16 weights drift far from the original waveform
+        self.keep_fp32_weights = behavior == MiniCPMOSpeechConfigBehavior.HIFT
+
+    @staticmethod
+    def speech_support(config) -> Tuple[bool, bool]:
+        """Whether the speech input and the speech output of this checkpoint are exported."""
+        # only the 4.5 generation is supported, the older ones use other speech modules
+        is_supported_version = str(getattr(config, "version", "")) == "4.5"
+        return (
+            is_supported_version and bool(getattr(config, "init_audio", False)),
+            is_supported_version and bool(getattr(config, "init_tts", False)),
+        )
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if isinstance(self._behavior, MiniCPMOSpeechConfigBehavior):
+            return copy.deepcopy(self._SPEECH_INPUTS[self._behavior])
+        return super().inputs
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if isinstance(self._behavior, MiniCPMOSpeechConfigBehavior):
+            return copy.deepcopy(self._SPEECH_OUTPUTS[self._behavior])
+        return super().outputs
+
+    def with_behavior(self, behavior: Union[str, MiniCPMVConfigBehavior, MiniCPMOSpeechConfigBehavior]):
+        if behavior == MiniCPMVConfigBehavior.LANGUAGE and self.has_speech_output:
+            # the TTS is conditioned on the hidden states of the language model
+            internal_config = get_vlm_internal_text_generation_config(
+                "qwen2", self._orig_config, self.int_dtype, self.float_dtype
+            )
+            config = Lfm3OmniLMConfigHelper(internal_config, patcher_cls=MiniCPMOLanguageModelPatcher)
+            config._normalized_config = internal_config._normalized_config
+            config.MIN_TRANSFORMERS_VERSION = self.MIN_TRANSFORMERS_VERSION
+            config.MAX_TRANSFORMERS_VERSION = self.MAX_TRANSFORMERS_VERSION
+            return config
+
+        if behavior in list(MiniCPMVConfigBehavior):
+            return super().with_behavior(behavior)
+
+        behavior = MiniCPMOSpeechConfigBehavior(behavior)
+        tts_models = {
+            MiniCPMOSpeechConfigBehavior.TTS: (get_vlm_text_generation_config, "num_audio_tokens"),
+            MiniCPMOSpeechConfigBehavior.TTS_TEXT_EMBEDDINGS: (get_vlm_text_embeddings_config, "num_text_tokens"),
+            MiniCPMOSpeechConfigBehavior.TTS_AUDIO_EMBEDDINGS: (get_vlm_text_embeddings_config, "num_audio_tokens"),
+        }
+        if behavior in tts_models:
+            get_config, vocab_size_name = tts_models[behavior]
+            return get_config(
+                "llama",
+                self._tts_text_config(self._orig_config.tts_config, vocab_size_name),
+                self.int_dtype,
+                self.float_dtype,
+                min_transformers_version=self.MIN_TRANSFORMERS_VERSION,
+                max_transformers_version=self.MAX_TRANSFORMERS_VERSION,
+            )
+
+        return self.__class__(
+            self._orig_config,
+            task=self.task,
+            int_dtype=self.int_dtype,
+            float_dtype=self.float_dtype,
+            behavior=behavior,
+            preprocessors=self._preprocessors,
+        )
+
+    @staticmethod
+    def _tts_text_config(tts_config, vocab_size_name: str):
+        from transformers import LlamaConfig
+
+        names = (
+            "hidden_size",
+            "intermediate_size",
+            "num_attention_heads",
+            "num_hidden_layers",
+            "num_key_value_heads",
+            "max_position_embeddings",
+        )
+        return LlamaConfig(
+            vocab_size=getattr(tts_config, vocab_size_name), **{name: getattr(tts_config, name) for name in names}
+        )
+
+    @staticmethod
+    def get_model_for_behavior(model, behavior: Union[str, MiniCPMVConfigBehavior, MiniCPMOSpeechConfigBehavior]):
+        if behavior in list(MiniCPMVConfigBehavior):
+            return MiniCPMVOpenVINOConfig.get_model_for_behavior(model, behavior)
+
+        behavior = MiniCPMOSpeechConfigBehavior(behavior)
+        if behavior == MiniCPMOSpeechConfigBehavior.AUDIO_ENCODER:
+            return _make_minicpmo_audio_encoder(model)
+        if behavior == MiniCPMOSpeechConfigBehavior.TTS:
+            return _make_minicpmo_tts_language_model(model.tts)
+        if behavior in (
+            MiniCPMOSpeechConfigBehavior.TTS_TEXT_EMBEDDINGS,
+            MiniCPMOSpeechConfigBehavior.TTS_AUDIO_EMBEDDINGS,
+        ):
+            is_text = behavior == MiniCPMOSpeechConfigBehavior.TTS_TEXT_EMBEDDINGS
+            embedding = model.tts.emb_text if is_text else model.tts.emb_code[0]
+            embedding.config = MiniCPMOOpenVINOConfig._tts_text_config(
+                model.config.tts_config, "num_text_tokens" if is_text else "num_audio_tokens"
+            )
+            return embedding
+        if behavior == MiniCPMOSpeechConfigBehavior.TTS_PROJECTOR:
+            return _make_minicpmo_tts_projector(model.tts)
+
+        flow, hift = model._ov_vocoder
+        if behavior == MiniCPMOSpeechConfigBehavior.FLOW_ENCODER:
+            vocoder_part = _make_minicpmo_flow_encoder(flow)
+        elif behavior == MiniCPMOSpeechConfigBehavior.FLOW_ESTIMATOR:
+            vocoder_part = flow.decoder.estimator
+        else:
+            vocoder_part = _make_minicpmo_hift(hift)
+        vocoder_part.config = model.config
+        return vocoder_part.eval()
+
+    def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
+        if isinstance(self._behavior, MiniCPMOSpeechConfigBehavior):
+            return ModelPatcher(self, model, model_kwargs or {})
+        return super().patch_model_for_export(model, model_kwargs)
 
 
 class MiniCPMV4_7ConfigBehavior(str, enum.Enum):

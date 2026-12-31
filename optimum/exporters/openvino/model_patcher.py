@@ -3149,9 +3149,10 @@ class LlavaImageEmbeddingModelPatcher(ModelPatcher):
         config: "OpenVINOConfig",
         model: "PreTrainedModel",
         model_kwargs: Dict[str, Any],
+        forward: Callable = llava_vision_embed_forward,
     ):
         model.__orig_forward = model.forward
-        model.forward = types.MethodType(llava_vision_embed_forward, model)
+        model.forward = types.MethodType(forward, model)
         super().__init__(config, model, model_kwargs)
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -5362,6 +5363,48 @@ class Qwen3OmniMoeLanguageModelPatcher(_Qwen3OmniMoeLMPatcherMixin, OVDecoderMod
         thinker_model._deepstack_process = thinker_model.__orig_deepstack_process
 
 
+def _lm_with_hidden_states_forward(
+    self, inputs_embeds, attention_mask, position_ids, past_key_values, use_cache=True, *, get_parts
+):
+    """
+    Forward of a language model that also returns its last hidden states, which a speech decoder is conditioned on.
+    `get_parts` returns the decoder and the output head of the patched model.
+    """
+    decoder, head = get_parts(self)
+    # `DynamicCache` takes the legacy tuple in its constructor only from transformers 4.54
+    if past_key_values is None or is_transformers_version(">=", "4.54"):
+        pkv = DynamicCache(past_key_values)
+    else:
+        pkv = DynamicCache.from_legacy_cache(past_key_values)
+    outputs = decoder(
+        inputs_embeds=inputs_embeds,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        use_cache=use_cache,
+        past_key_values=pkv,
+    )
+    hidden_states = outputs[0]
+    logits = head(hidden_states)
+    return (logits, hidden_states, postprocess_past_key_values(outputs.past_key_values))
+
+
+class MiniCPMOLanguageModelPatcher(LlavaImageEmbeddingModelPatcher, OVDecoderModelPatcher):
+    """
+    Exports the hidden states of the MiniCPM-o language model next to the logits, the TTS is conditioned on them.
+    Replacing and restoring the forward comes from `LlavaImageEmbeddingModelPatcher`, the decoder patching from
+    `OVDecoderModelPatcher`.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        forward = functools.partial(_lm_with_hidden_states_forward, get_parts=lambda m: (m.model, m.lm_head))
+        super().__init__(config, model, model_kwargs, forward=forward)
+
+
 class Qwen3OmniMoeTalkerLanguageModelPatcher(_Qwen3OmniMoeLMPatcherMixin, OVDecoderModelPatcher):
     def __init__(
         self,
@@ -5378,21 +5421,13 @@ class Qwen3OmniMoeTalkerLanguageModelPatcher(_Qwen3OmniMoeLMPatcherMixin, OVDeco
 
         # Modified from: https://github.com/huggingface/transformers/blob/v5.0.0/src/transformers/models/qwen3_omni_moe/modeling_qwen3_omni_moe.py#L2390
         # (changed to return logits, hidden_states, past_key_values tuple)
-        def lm_forward(self, inputs_embeds, attention_mask, position_ids, past_key_values, use_cache=True):
-            pkv = DynamicCache(past_key_values)
-            outputs = self.talker.model(
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                use_cache=use_cache,
-                past_key_values=pkv,
-            )
-            hidden_states = outputs[0]
-            logits = self.talker.codec_head(hidden_states)
-            return (logits, hidden_states, postprocess_past_key_values(outputs.past_key_values))
-
         model.__orig_forward = model.forward
-        model.forward = types.MethodType(lm_forward, model)
+        model.forward = types.MethodType(
+            functools.partial(
+                _lm_with_hidden_states_forward, get_parts=lambda m: (m.talker.model, m.talker.codec_head)
+            ),
+            model,
+        )
         super().__init__(config, model, model_kwargs)
 
     def __exit__(self, exc_type, exc_value, traceback):

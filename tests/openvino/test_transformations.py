@@ -786,6 +786,12 @@ if is_transformers_version(">=", "5.8"):
             "ConvertToPowerStatic",
         ],
     }
+# MiniCPM-o 4.5 is remote code, supported with the transformers versions of its export config.
+if is_transformers_version(">=", "4.51.0") and is_transformers_version("<=", "4.51.3"):
+    ARCH_TO_EXPECTED_TRANSFORMATIONS["minicpmo_4_5"] = {
+        "convert": [],
+        "compile": ["SDPASubgraphFusion", "RoPEFusion"],
+    }
 # DSpark drafts describe their RoPE in the rope_parameters of transformers 5, which earlier versions misread.
 if is_transformers_version(">=", "5"):
     ARCH_TO_EXPECTED_TRANSFORMATIONS["minicpmv4_7_dspark"] = _DFLASH_DRAFT_TRANSFORMATIONS

@@ -18,6 +18,7 @@ import gc
 import inspect
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -94,6 +95,8 @@ from .utils_annotations import add_hidden_states_rt_info, add_mtp_hidden_states_
 
 
 logger = logging.getLogger(__name__)
+
+_MINICPMO_DEFAULT_VOICE = "system_ref_audio.wav"
 
 if is_torch_available():
     import torch.nn as nn
@@ -210,7 +213,10 @@ def _save_model(
     config: "OpenVINOConfig" = None,
     source_model=None,
 ):
-    compress_to_fp16 = ov_config is not None and ov_config.dtype == "fp16"
+    # some submodels are numerically sensitive, their weights are not compressed
+    compress_to_fp16 = (
+        ov_config is not None and ov_config.dtype == "fp16" and not getattr(config, "keep_fp32_weights", False)
+    )
     model = _add_version_info_to_model(model, library_name)
 
     runtime_options = config.runtime_options if hasattr(config, "runtime_options") else {}
@@ -1057,6 +1063,9 @@ def export_from_model(
         library_name=library_name,
     )
 
+    if model_type == "minicpmo" and getattr(model.config, "speech_config", None):
+        _export_minicpmo_vocoder_onnx_parts(model.config, output)
+
     return files_subpaths + nested_submodel_paths
 
 
@@ -1238,6 +1247,88 @@ def _add_version_info_to_model(model: Model, library_name: Optional[str] = None)
     return model
 
 
+def _minicpmo_asset_dir(config) -> Path:
+    """The `assets` directory of the MiniCPM-o checkpoint, with the vocoder weights and the reference voices."""
+    if os.path.isdir(config._name_or_path):
+        return Path(config._name_or_path) / "assets"
+
+    from huggingface_hub import snapshot_download
+
+    snapshot = snapshot_download(
+        config._name_or_path,
+        revision=getattr(config, "_commit_hash", None),
+        allow_patterns=["assets/token2wav/*", f"assets/{_MINICPMO_DEFAULT_VOICE}"],
+    )
+    return Path(snapshot) / "assets"
+
+
+def _prepare_minicpmo_speech_output(model: "PreTrainedModel", preprocessors: Optional[List[Any]]):
+    """
+    Loads the vocoder of MiniCPM-o (it is not part of the `transformers` model) and saves in the config what the
+    runtime needs to run the TTS and the vocoder.
+    """
+    try:
+        from hyperpyyaml import load_hyperpyyaml
+        from stepaudio2.flashcosyvoice.modules.hifigan import HiFTGenerator
+        from stepaudio2.token2wav import _setup_cosyvoice2_alias
+    except ImportError as e:
+        raise ImportError(
+            "Exporting the speech output of MiniCPM-o requires its vocoder package, install it with "
+            '`pip install "minicpmo-utils[all]==1.0.6"`.'
+        ) from e
+
+    import torch
+
+    tokenizer = next((p for p in preprocessors or [] if hasattr(p, "convert_tokens_to_ids")), None)
+    if tokenizer is None:
+        raise ValueError("The tokenizer is required to export the speech output of MiniCPM-o.")
+
+    vocoder_dir = _minicpmo_asset_dir(model.config) / "token2wav"
+    _setup_cosyvoice2_alias()
+    with open(vocoder_dir / "flow.yaml") as f:
+        flow = load_hyperpyyaml(f)["flow"]
+    flow.load_state_dict(torch.load(vocoder_dir / "flow.pt", map_location="cpu", weights_only=True))
+    hift = HiFTGenerator()
+    hift_state_dict = torch.load(vocoder_dir / "hift.pt", map_location="cpu", weights_only=True)
+    hift.load_state_dict({k.replace("generator.", ""): v for k, v in hift_state_dict.items()})
+    model._ov_vocoder = (flow.float().eval(), hift.float().eval())
+
+    model.config.speech_config = {
+        "vocab_size": flow.input_embedding.num_embeddings,
+        "spk_embed_dim": flow.spk_embed_affine_layer.in_features,
+        "num_mels": flow.output_size,
+        "up_rate": flow.up_rate,
+        "cfg_rate": flow.decoder.inference_cfg_rate,
+        "n_timesteps": 10,  # default of `stepaudio2.Token2wav`
+        "n_fft": hift.istft_params["n_fft"],
+        "hop_length": hift.istft_params["hop_len"],
+        "sampling_rate": hift.sampling_rate,
+        "audio_limit": hift.audio_limit,
+        "tts_bos_token_id": tokenizer.convert_tokens_to_ids("<|tts_bos|>"),
+        "tts_eos_token_id": tokenizer.convert_tokens_to_ids("<|tts_eos|>"),
+    }
+
+
+def _export_minicpmo_vocoder_onnx_parts(config, output: Path):
+    """Converts the two ONNX models of the vocoder, which describe the reference voice, and saves the default voice."""
+    import openvino as ov
+
+    asset_dir = _minicpmo_asset_dir(config)
+    for name, file_name in (
+        ("speaker_encoder", "campplus.onnx"),
+        ("speech_code_encoder", "speech_tokenizer_v2_25hz.onnx"),
+    ):
+        # these networks pick codebook entries and describe a voice, fp16 weights change the result
+        ov.save_model(
+            ov.convert_model(asset_dir / "token2wav" / file_name),
+            output / f"openvino_{name}_model.xml",
+            compress_to_fp16=False,
+        )
+    default_voice = asset_dir / _MINICPMO_DEFAULT_VOICE
+    if default_voice.is_file():
+        shutil.copy(default_voice, output / _MINICPMO_DEFAULT_VOICE)
+
+
 def _get_multi_modal_submodels_and_export_configs(
     model: "PreTrainedModel",
     task: str,
@@ -1290,6 +1381,9 @@ def _get_multi_modal_submodels_and_export_configs(
     main_config_cls = TasksManager.get_exporter_config_constructor(
         model=model, task=task, exporter="openvino", library_name=library_name
     )
+    if model_type == "minicpmo" and main_config_cls.func.speech_support(model.config)[1]:
+        _prepare_minicpmo_speech_output(model, preprocessors)
+
     main_config = main_config_cls(
         model.config, int_dtype=int_dtype, float_dtype=float_dtype, preprocessors=preprocessors
     )

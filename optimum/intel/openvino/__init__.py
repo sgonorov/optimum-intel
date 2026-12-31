@@ -104,43 +104,52 @@ from .modeling_visual_language import (
 
 
 if is_diffusers_available():
-    from .modeling_diffusion import (
-        OVDiffusionPipeline,
-        OVFlux2KleinPipeline,
-        OVFluxFillPipeline,
-        OVFluxImg2ImgPipeline,
-        OVFluxInpaintPipeline,
-        OVFluxPipeline,
-        OVLatentConsistencyModelImg2ImgPipeline,
-        OVLatentConsistencyModelPipeline,
-        OVLTX2ConditionPipeline,
-        OVLTX2ImageToVideoPipeline,
-        OVLTX2Pipeline,
-        OVLTXImageToVideoPipeline,
-        OVLTXPipeline,
-        OVPipelineForImage2Image,
-        OVPipelineForImage2Video,
-        OVPipelineForInpainting,
-        OVPipelineForText2Image,
-        OVPipelineForText2Video,
-        OVQwenImage21Img2ImgPipeline,
-        OVQwenImage21Pipeline,
-        OVQwenImagePipeline,
-        OVSanaPipeline,
-        OVSanaSprintPipeline,
-        OVStableDiffusion3Img2ImgPipeline,
-        OVStableDiffusion3InpaintPipeline,
-        OVStableDiffusion3Pipeline,
-        OVStableDiffusionImg2ImgPipeline,
-        OVStableDiffusionInpaintPipeline,
-        OVStableDiffusionPipeline,
-        OVStableDiffusionXLImg2ImgPipeline,
-        OVStableDiffusionXLInpaintPipeline,
-        OVStableDiffusionXLPipeline,
-        OVZImageImg2ImgPipeline,
-        OVZImageInpaintPipeline,
-        OVZImagePipeline,
+    # Loaded on first access: diffusers imports its pipelines eagerly and some of them need a newer transformers
+    # than the installed one, which must not break the export of models that are not diffusion pipelines.
+    _DIFFUSION_CLASSES = (
+        "OVDiffusionPipeline",
+        "OVFlux2KleinPipeline",
+        "OVFluxFillPipeline",
+        "OVFluxImg2ImgPipeline",
+        "OVFluxInpaintPipeline",
+        "OVFluxPipeline",
+        "OVLatentConsistencyModelImg2ImgPipeline",
+        "OVLatentConsistencyModelPipeline",
+        "OVLTX2ConditionPipeline",
+        "OVLTX2ImageToVideoPipeline",
+        "OVLTX2Pipeline",
+        "OVLTXImageToVideoPipeline",
+        "OVLTXPipeline",
+        "OVPipelineForImage2Image",
+        "OVPipelineForImage2Video",
+        "OVPipelineForInpainting",
+        "OVPipelineForText2Image",
+        "OVPipelineForText2Video",
+        "OVQwenImage21Img2ImgPipeline",
+        "OVQwenImage21Pipeline",
+        "OVQwenImagePipeline",
+        "OVSanaPipeline",
+        "OVSanaSprintPipeline",
+        "OVStableDiffusion3Img2ImgPipeline",
+        "OVStableDiffusion3InpaintPipeline",
+        "OVStableDiffusion3Pipeline",
+        "OVStableDiffusionImg2ImgPipeline",
+        "OVStableDiffusionInpaintPipeline",
+        "OVStableDiffusionPipeline",
+        "OVStableDiffusionXLImg2ImgPipeline",
+        "OVStableDiffusionXLInpaintPipeline",
+        "OVStableDiffusionXLPipeline",
+        "OVZImageImg2ImgPipeline",
+        "OVZImageInpaintPipeline",
+        "OVZImagePipeline",
     )
+
+    def __getattr__(name):
+        if name in _DIFFUSION_CLASSES:
+            from . import modeling_diffusion
+
+            return getattr(modeling_diffusion, name)
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if is_sentence_transformers_available():

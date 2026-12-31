@@ -1,6 +1,7 @@
 import base64
 import copy
 import enum
+import functools
 import hashlib
 import importlib
 import inspect
@@ -2974,7 +2975,102 @@ class _OVMiniCPMVForCausalLM(OVModelForVisualCausalLM):
         return inputs
 
 
+class OVMiniCPMOSpeechPart(OVModelPart):
+    """A speech submodel of MiniCPM-o: takes the named graph inputs and returns all the outputs."""
+
+    def forward(self, **inputs):
+        self.compile()
+        results = self.request(inputs)
+        return [torch.from_numpy(results[i].copy()) for i in range(len(results))]
+
+
 class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
+    """
+    MiniCPM-o: MiniCPM-V with speech input (a Whisper encoder whose features replace placeholders of the prompt) and,
+    for version 4.5, speech output from a separate TTS model conditioned on the hidden states of the language model,
+    followed by a flow matching vocoder.
+    """
+
+    speech_output_parts = [
+        "tts",
+        "tts_text_embeddings",
+        "tts_audio_embeddings",
+        "tts_projector",
+        "flow_encoder",
+        "flow_estimator",
+        "hift",
+        "speaker_encoder",
+        "speech_code_encoder",
+    ]
+    additional_parts = _OVMiniCPMVForCausalLM.additional_parts + ["audio_encoder"] + speech_output_parts
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.has_speech_output:
+            from optimum.exporters.openvino.model_configs import MiniCPMOOpenVINOConfig
+
+            # the TTS language model is stateful and embeds its own output tokens (the audio codes)
+            self.tts = OVModelWithEmbedForCausalLM(
+                self.tts.model,
+                self.tts_audio_embeddings.model,
+                config=MiniCPMOOpenVINOConfig._tts_text_config(self.config.tts_config, "num_audio_tokens"),
+                device=self._device,
+                ov_config=self.ov_config,
+                model_save_dir=self.model_save_dir,
+                compile=self._compile_only or kwargs.get("compile", True),
+                compile_only=self._compile_only,
+            )
+
+    @property
+    def has_speech_output(self) -> bool:
+        return all(getattr(self, part, None) is not None for part in self.speech_output_parts)
+
+    def get_multimodal_embeddings(
+        self,
+        input_ids,
+        pixel_values=None,
+        attention_mask=None,
+        position_ids=None,
+        audio_features=None,
+        audio_feature_lens=None,
+        audio_bounds=None,
+        **kwargs,
+    ):
+        inputs_embeds, attention_mask, position_ids = super().get_multimodal_embeddings(
+            input_ids,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            **kwargs,
+        )
+        if audio_features is None or len(audio_features) == 0:
+            return inputs_embeds, attention_mask, position_ids
+
+        if self.audio_encoder is None:
+            raise ValueError("Audio input is not supported for this MiniCPMO model, it has no audio encoder.")
+
+        feature_lens = torch.hstack(list(audio_feature_lens)).long()
+        audio_embeds = torch.from_numpy(
+            self.audio_encoder(input_features=audio_features, audio_feature_lens=feature_lens).copy()
+        )
+        # see `MiniCPMO._get_feat_extract_output_lengths`: convolution with stride 2, then average pooling
+        pool_step = self.config.audio_pool_step
+        num_tokens = ((feature_lens - 1) // 2 + 1 - pool_step) // pool_step + 1
+        clips = iter(embeds[:length] for embeds, length in zip(audio_embeds, num_tokens))
+
+        inputs_embeds = torch.as_tensor(inputs_embeds).clone()
+        for sample, (sample_lens, bounds) in enumerate(zip(audio_feature_lens, audio_bounds)):
+            if len(sample_lens) == 0:
+                continue
+            sample_embeds = torch.cat([next(clips) for _ in range(len(sample_lens))])
+            indices = torch.cat([torch.arange(int(start), int(end)) for start, end in bounds])
+            if len(indices) != len(sample_embeds):
+                raise ValueError(
+                    f"The prompt has {len(indices)} audio placeholders for {len(sample_embeds)} audio embeddings."
+                )
+            inputs_embeds[sample, indices] = sample_embeds.to(inputs_embeds.dtype)
+        return inputs_embeds, attention_mask, position_ids
+
     def prepare_inputs_for_generation(
         self,
         input_ids,
@@ -2989,11 +3085,7 @@ class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
         audio_feature_lens=None,
         **kwargs,
     ):
-        # Audio modality is not supported for MiniCPMO
-        if audio_features is not None and len(audio_features) > 0:
-            raise ValueError("Audio input is not supported for MiniCPMO")
-
-        return super().prepare_inputs_for_generation(
+        model_inputs = super().prepare_inputs_for_generation(
             input_ids=input_ids,
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
@@ -3002,6 +3094,235 @@ class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
             attention_mask=attention_mask,
             **kwargs,
         )
+        # the audio is part of the prompt, it is only needed for the first step
+        if past_key_values is None:
+            model_inputs.update(
+                audio_features=audio_features, audio_feature_lens=audio_feature_lens, audio_bounds=audio_bounds
+            )
+        return model_inputs
+
+    def generate(
+        self,
+        *args,
+        return_audio: bool = False,
+        ref_audio: Optional[np.ndarray] = None,
+        tts_do_sample: bool = True,
+        tts_temperature: float = 0.8,
+        tts_top_p: float = 0.85,
+        tts_top_k: int = 25,
+        tts_repetition_penalty: float = 1.05,
+        tts_min_new_tokens: int = 50,
+        tts_max_new_tokens: int = 2048,
+        **kwargs,
+    ):
+        """
+        `GenerationMixin.generate` with an optional spoken reply.
+
+        Args:
+            return_audio (`bool`, defaults to `False`):
+                Also synthesize the reply, the method then returns `(outputs, waveform)`. `waveform` is a 24 kHz
+                tensor of shape `(1, 1, num_samples)`, or `None` if the reply has nothing to say. The prompt has to end
+                with the speech template, see `preprocess_inputs(..., use_tts_template=True)`.
+            ref_audio (`np.ndarray`, *optional*):
+                16 kHz mono waveform of the voice to clone. Defaults to the voice shipped with the model.
+            tts_* :
+                Sampling of the audio codes, the defaults are the ones of the original model.
+        """
+        if not return_audio:
+            return super().generate(*args, **kwargs)
+
+        if not self.has_speech_output:
+            raise ValueError("This model was exported without the speech output models, `return_audio` must be False.")
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        tts_bos = self.config.speech_config["tts_bos_token_id"]
+        if input_ids is None or input_ids.shape[0] != 1 or tts_bos not in input_ids:
+            raise ValueError(
+                "`return_audio=True` requires `input_ids` of batch size 1 which end with the speech template, "
+                "create them with `preprocess_inputs(..., use_tts_template=True)`."
+            )
+        if kwargs.get("num_beams", self.generation_config.num_beams) != 1:
+            raise ValueError("`return_audio=True` does not support beam search.")
+
+        hidden_states = []
+        language_model_forward = self.language_model.forward
+
+        def forward_with_hidden_states(*forward_args, **forward_kwargs):
+            result = language_model_forward(*forward_args, **forward_kwargs)
+            hidden_states.append(result.last_hidden_state)
+            return result
+
+        self.language_model.forward = forward_with_hidden_states
+        self.language_model._collecting_hidden_states = True
+        try:
+            outputs = super().generate(*args, **kwargs)
+        finally:
+            self.language_model.forward = language_model_forward
+            self.language_model._collecting_hidden_states = False
+
+        sequences = outputs if isinstance(outputs, torch.Tensor) else outputs.sequences
+        codes = []
+        tts_inputs_embeds = self._get_tts_inputs_embeds(sequences[0], torch.cat(hidden_states, dim=1)[0])
+        if tts_inputs_embeds is not None:
+            codes = self.generate_speech_codes(
+                tts_inputs_embeds,
+                do_sample=tts_do_sample,
+                temperature=tts_temperature,
+                top_p=tts_top_p,
+                top_k=tts_top_k,
+                repetition_penalty=tts_repetition_penalty,
+                min_new_tokens=tts_min_new_tokens,
+                max_new_tokens=tts_max_new_tokens,
+            )
+        waveform = self.vocode(codes, ref_audio) if codes else None
+        return outputs, waveform
+
+    def _get_tts_inputs_embeds(self, sequence: torch.Tensor, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        """
+        Conditioning of the TTS, see `MiniCPMO._generate_speech_non_streaming`: the text of the reply, each token with
+        the hidden state of the language model for it, then the end of text and the start of audio tokens.
+        """
+        speech_config = self.config.speech_config
+        tts_config = self.config.tts_config
+        start = (sequence == speech_config["tts_bos_token_id"]).nonzero()[-1].item() + 1
+        ends = (sequence[start:] == speech_config["tts_eos_token_id"]).nonzero()
+        end = start + ends[0].item() if len(ends) > 0 else len(sequence)
+        # the last generated token has no hidden state
+        end = min(end, len(hidden_states))
+        if end <= start:
+            return None
+
+        text_embeds = self.tts_text_embeddings(input=sequence[start:end][None])[0]
+        hidden_embeds = self.tts_projector(hidden_states=hidden_states[start:end][None])[0]
+        markers = torch.tensor([[tts_config.text_eos_token_id, tts_config.audio_bos_token_id]])
+        return torch.cat([text_embeds + hidden_embeds, self.tts_text_embeddings(input=markers)[0]], dim=1)
+
+    def generate_speech_codes(
+        self,
+        inputs_embeds: torch.Tensor,
+        do_sample: bool,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        repetition_penalty: float,
+        min_new_tokens: int,
+        max_new_tokens: int,
+    ) -> List[int]:
+        """Audio codes of the TTS language model, sampled as in `MiniCPMTTS.generate`."""
+        eos_token_id = self.config.tts_config.num_audio_tokens - 1
+        warpers = [TopPLogitsWarper(top_p, min_tokens_to_keep=3), TopKLogitsWarper(top_k, min_tokens_to_keep=3)]
+        codes, past_key_values, past_length = [], None, 0
+        for step in range(max_new_tokens):
+            length = past_length + inputs_embeds.shape[1]
+            result = self.tts.forward(
+                input_ids=None,
+                inputs_embeds=inputs_embeds,
+                attention_mask=torch.ones((1, length), dtype=torch.long),
+                position_ids=torch.arange(past_length, length)[None],
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            past_key_values, past_length = result.past_key_values, length
+            logits = result.logits[:, -1].float()
+            if do_sample:
+                logits = logits / temperature
+                # the penalty grows with the number of occurrences in the last 16 codes
+                if codes:
+                    counts = torch.bincount(torch.tensor(codes[-16:]), minlength=logits.shape[-1])
+                    penalty = repetition_penalty ** counts[None].float()
+                    logits = torch.where(logits < 0, logits * penalty, logits / penalty)
+                    for warper in warpers:
+                        logits = warper(None, logits)
+            if step < min_new_tokens:
+                logits[:, eos_token_id] = -torch.inf
+            if do_sample:
+                code = torch.multinomial(logits.softmax(-1), num_samples=1)
+            else:
+                code = logits.argmax(-1, keepdim=True)
+            if code.item() == eos_token_id:
+                break
+            codes.append(code.item())
+            inputs_embeds = torch.from_numpy(self.tts.embed_tokens(code).copy())
+        return codes
+
+    def _load_default_voice(self) -> np.ndarray:
+        import soundfile as sf
+        import torchaudio
+
+        path = Path(self.model_save_dir) / "system_ref_audio.wav"
+        if not path.is_file():
+            raise ValueError("The model directory has no default voice, pass `ref_audio` (16 kHz mono waveform).")
+        audio, sampling_rate = sf.read(path, dtype="float32", always_2d=True)
+        return torchaudio.functional.resample(torch.from_numpy(audio.mean(axis=1)), sampling_rate, 16000).numpy()
+
+    def vocode(self, codes: List[int], ref_audio: Optional[np.ndarray] = None) -> torch.Tensor:
+        """
+        Waveform of the audio codes in the voice of `ref_audio`, the flow matching vocoder of `stepaudio2.Token2wav`.
+        """
+        try:
+            import s3tokenizer
+            import torchaudio
+            from stepaudio2.flashcosyvoice.utils.audio import mel_spectrogram
+        except ImportError as e:
+            raise ImportError(
+                "The speech output of MiniCPM-o requires the feature extraction of its vocoder package, install it "
+                'with `pip install "minicpmo-utils[all]==1.0.6"`.'
+            ) from e
+
+        speech_config = self.config.speech_config
+        audio = self._load_default_voice() if ref_audio is None else ref_audio
+        audio = torch.as_tensor(np.asarray(audio), dtype=torch.float32)
+
+        # the reference voice: its speech codes, speaker embedding and mel spectrogram
+        log_mel = s3tokenizer.log_mel_spectrogram(audio)
+        prompt_codes = self.speech_code_encoder(
+            feats=log_mel[None], feats_length=torch.tensor([log_mel.shape[1]], dtype=torch.int32)
+        )[0].long()
+        fbank = torchaudio.compliance.kaldi.fbank(audio[None], num_mel_bins=80, dither=0, sample_frequency=16000)
+        speaker = self.speaker_encoder(input=(fbank - fbank.mean(dim=0, keepdim=True))[None])[0]
+        prompt_audio = torchaudio.transforms.Resample(orig_freq=16000, new_freq=speech_config["sampling_rate"])(audio)
+        prompt_mel = mel_spectrogram(prompt_audio[None]).transpose(1, 2)
+        prompt_length = prompt_codes.shape[1] * speech_config["up_rate"]
+        prompt_mel = torch.nn.functional.pad(
+            prompt_mel, (0, 0, 0, prompt_length - prompt_mel.shape[1]), mode="replicate"
+        )
+
+        token = torch.cat([prompt_codes, torch.tensor([codes])], dim=1)
+        hidden_states, spks = self.flow_encoder(token=token, embedding=speaker)
+        mu = hidden_states.transpose(1, 2)
+        cond = torch.zeros_like(mu)
+        cond[:, :, :prompt_length] = prompt_mel.transpose(1, 2)
+        mel = self._solve_flow(mu, spks, cond)[:, :, prompt_length:]
+
+        # inverse STFT of the HiFT spectrum, see `HiFTGenerator._istft`
+        magnitude, phase = self.hift(speech_feat=mel)[0].chunk(2, dim=1)
+        n_fft = speech_config["n_fft"]
+        waveform = torch.istft(
+            torch.polar(magnitude.clamp(max=1e2), phase),
+            n_fft,
+            speech_config["hop_length"],
+            n_fft,
+            window=torch.hann_window(n_fft),
+        )
+        return waveform.clamp(-speech_config["audio_limit"], speech_config["audio_limit"])[None]
+
+    def _solve_flow(self, mu: torch.Tensor, spks: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        """
+        Euler solver with classifier free guidance and a cosine schedule, see `CausalConditionalCFM.solve_euler`.
+        """
+        cfg_rate = self.config.speech_config["cfg_rate"]
+        # the original draws the noise once when the vocoder is loaded, a fixed seed keeps the output reproducible
+        x = torch.randn(mu.shape, generator=torch.Generator().manual_seed(0))
+        t_span = 1 - torch.cos(torch.linspace(0, 1, self.config.speech_config["n_timesteps"] + 1) * 0.5 * torch.pi)
+        # the second entry of the batch is the unconditional pass
+        mask = torch.ones(2, 1, mu.shape[2])
+        mu, spks, cond = (torch.cat([value, torch.zeros_like(value)]) for value in (mu, spks, cond))
+        for t, next_t in zip(t_span[:-1], t_span[1:]):
+            velocity = self.flow_estimator(x=torch.cat([x, x]), mask=mask, mu=mu, t=t.repeat(2), spks=spks, cond=cond)[
+                0
+            ]
+            conditional, unconditional = velocity.chunk(2)
+            x = x + (next_t - t) * ((1 + cfg_rate) * conditional - cfg_rate * unconditional)
+        return x
 
     @staticmethod
     def preprocess_inputs(
@@ -3012,16 +3333,30 @@ class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
         config: Optional[PretrainedConfig] = None,
         video: Optional["VideoInput"] = None,
         audio: Optional[np.ndarray] = None,
+        use_tts_template: Optional[bool] = None,
     ):
+        """
+        `audio` is a 16 kHz mono waveform. `use_tts_template` makes the prompt ask for a reply which can be spoken
+        (`generate(..., return_audio=True)`), it defaults to `True` when there is audio.
+        """
         if processor is None:
             raise ValueError("Processor is required.")
         if video is not None:
             raise ValueError("Video input is not supported")
-        if audio is not None:
-            raise ValueError("Audio input is not supported")
-        messages = [{"role": "user", "content": text if image is None else "(<image>./</image>)\n" + text}]
-        prompt = processor.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = processor([prompt], [image], return_tensors="pt")
+        if use_tts_template is None:
+            use_tts_template = audio is not None
+        content = text if audio is None else "<audio>./</audio>\n" + text
+        if image is not None:
+            # MiniCPM-o 4.5 dropped the parentheses around the image tag of the earlier versions
+            tag = "<image>./</image>" if float(processor.version) >= 4.5 else "(<image>./</image>)"
+            content = tag + "\n" + content
+        messages = [{"role": "user", "content": content}]
+        template_kwargs = {"use_tts_template": True, "enable_thinking": False} if use_tts_template else {}
+        prompt = processor.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **template_kwargs
+        )
+        audio_args = [] if audio is None else [[[np.asarray(audio, dtype=np.float32)]]]
+        inputs = processor([prompt], [image], *audio_args, return_tensors="pt")
         inputs.pop("image_sizes", None)
         return inputs
 
@@ -5639,14 +5974,19 @@ class _OVQwen3OmniMoeForCausalLM(OVModelForVisualCausalLM):
 
 
 # any-to-any models (text, image, video, audio in; text and speech out) served by OVModelForMultimodalLM
-MULTIMODAL_LM_MODEL_TYPES = ("qwen3_omni_moe", "lfm3_omni")
+MULTIMODAL_LM_MODEL_TYPES = ("qwen3_omni_moe", "lfm3_omni", "minicpmo")
 
 
 class OVModelForMultimodalLM(OVBaseModel, GenerationMixin):
     export_feature = "image-text-to-text"
     auto_model_class = transformers_auto_class
 
-    def __init__(self, *, _inner: Union["_OVQwen3OmniMoeForCausalLM", "_OVLfm3OmniForCausalLM"], **kwargs):
+    def __init__(
+        self,
+        *,
+        _inner: Union["_OVQwen3OmniMoeForCausalLM", "_OVLfm3OmniForCausalLM", "_OVMiniCPMOForCausalLM"],
+        **kwargs,
+    ):
         object.__setattr__(self, "_inner", _inner)
         # the inputs of the wrapped architecture, also when called on the instance without a config
         object.__setattr__(self, "preprocess_inputs", type(_inner).preprocess_inputs)
@@ -9192,6 +9532,14 @@ class OVLfm3OmniAudioDecoder(OVModelPart):
     def forward(self, audio_codes):
         self.compile()
         return torch.from_numpy(self.request({"audio_codes": audio_codes})[0])
+
+
+MODEL_PARTS_CLS_MAPPING.update(
+    {
+        part: functools.partial(OVMiniCPMOSpeechPart, model_name=part)
+        for part in _OVMiniCPMOForCausalLM.speech_output_parts
+    }
+)
 
 
 MODEL_PARTS_CLS_MAPPING.update(

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -218,6 +219,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         )
 
     EXPECTED_NUMBER_OF_TOKENIZER_MODELS = {
+        "minicpmo_4_5": 2,
         "gpt2": 2,
         "t5": 2,
         "albert": 2,
@@ -332,6 +334,10 @@ class OVCLIExportTestCase(unittest.TestCase):
         if TEST_NAME_TO_MODEL_TYPE.get(model_type, model_type)
         in get_supported_model_for_library("transformers") | get_supported_model_for_library("diffusers")
     }
+
+    # MiniCPM-o 4.5 exports the speech submodels, its vocoder needs the minicpmo-utils package
+    if is_model_type_transformers_compatible("minicpmo") and importlib.util.find_spec("stepaudio2") is not None:
+        SUPPORTED_ARCHITECTURES.append(("image-text-to-text", "minicpmo_4_5"))
 
     SUPPORTED_SD_HYBRID_ARCHITECTURES = [
         ("flux", 7, 56),
@@ -1053,6 +1059,12 @@ class OVCLIExportTestCase(unittest.TestCase):
         # qwen3_omni_moe spans multiple tasks but always loads via OVModelForMultimodalLM,
         # the dedicated omni-modal wrapper (talker/audio_encoder/code2wav) for this architecture.
         if model_type == "qwen3_omni_moe":
+            from optimum.intel.openvino import OVModelForMultimodalLM
+
+            return OVModelForMultimodalLM.from_pretrained(tmpdir, **model_kwargs)
+
+        # MiniCPM-o 4.5 with speech submodels is loaded with the omni-modal wrapper as well
+        if model_type == "minicpmo_4_5":
             from optimum.intel.openvino import OVModelForMultimodalLM
 
             return OVModelForMultimodalLM.from_pretrained(tmpdir, **model_kwargs)
