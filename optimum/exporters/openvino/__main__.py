@@ -498,7 +498,7 @@ def main_export(
 
         if original_task == "auto" and model_type in {"phi4mm", "phi4_multimodal"}:
             task = "image-text-to-text"
-        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni", "minicpmo"):
             task = "image-text-to-text"
 
         if model_type not in TasksManager._SUPPORTED_MODEL_TYPE:
@@ -938,7 +938,7 @@ def _main_quantize(
         # phi4mm is only misrouted by task inference, so keep its redirect limited to the auto case.
         if original_task == "auto" and model_type in ["phi4mm", "phi4_multimodal"]:
             task = "image-text-to-text"
-        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni", "minicpmo"):
             task = "image-text-to-text"
 
     # Step 1. Obtain the correct OpenVINO model class

@@ -17,6 +17,7 @@ import dataclasses
 import inspect
 import logging
 import random
+import sys
 from collections import UserDict, deque
 from contextlib import contextmanager
 from io import BytesIO
@@ -43,7 +44,6 @@ from ..utils.import_utils import (
     PILLOW_IMPORT_ERROR,
     _nncf_version,
     is_datasets_available,
-    is_diffusers_available,
     is_nncf_version,
     is_pillow_available,
     is_sentence_transformers_available,
@@ -76,9 +76,6 @@ from .utils import (
 )
 
 
-if is_diffusers_available():
-    from optimum.intel.openvino.modeling_diffusion import OVDiffusionPipeline
-
 if is_datasets_available():
     from datasets import Dataset
 
@@ -88,6 +85,13 @@ if is_sentence_transformers_available():
 
 core = Core()
 logger = logging.getLogger(__name__)
+
+
+def _is_diffusion_pipeline(model) -> bool:
+    # `modeling_diffusion` is not imported here (see `optimum/intel/openvino/__init__.py`). An instance of its
+    # classes can only exist once the module is loaded.
+    module = sys.modules.get("optimum.intel.openvino.modeling_diffusion")
+    return module is not None and isinstance(model, module.OVDiffusionPipeline)
 
 
 class OVCalibrationDataset(UserDict):
@@ -339,7 +343,7 @@ class OVCalibrationDatasetBuilder:
                 )
             else:
                 raise Exception
-        elif is_diffusers_available() and isinstance(self.model, OVDiffusionPipeline):
+        elif _is_diffusion_pipeline(self.model):
             if isinstance(config.dataset, str):
                 dataset_name = config.dataset
                 dataset_metadata = PREDEFINED_SD_DATASETS[dataset_name]
@@ -505,8 +509,7 @@ class OVCalibrationDatasetBuilder:
                     OVSamModel,
                 ),
             )
-            or is_diffusers_available()
-            and isinstance(self.model, OVDiffusionPipeline)
+            or _is_diffusion_pipeline(self.model)
             or is_sentence_transformers_available()
             and isinstance(self.model, OVSentenceTransformer)
         ):
@@ -522,7 +525,7 @@ class OVCalibrationDatasetBuilder:
                 return self._prepare_speech_to_text_calibration_data(quantization_config, dataset)
             elif isinstance(self.model, OVModelForSeq2SeqLM):
                 return self._prepare_text_to_text_calibration_data(quantization_config, dataset)
-            elif is_diffusers_available() and isinstance(self.model, OVDiffusionPipeline):
+            elif _is_diffusion_pipeline(self.model):
                 return self._prepare_diffusion_calibration_data(quantization_config, dataset)
             elif (
                 isinstance(self.model, (OVModelForFeatureExtraction, OVModelForMaskedLM))
@@ -1415,8 +1418,7 @@ class OVQuantizer(OptimumQuantizer):
         if calibration_dataset is not None and not isinstance(calibration_dataset, OVCalibrationDataset):
             # Process custom calibration dataset
             if (
-                is_diffusers_available()
-                and isinstance(self.model, OVDiffusionPipeline)
+                _is_diffusion_pipeline(self.model)
                 and is_datasets_available()
                 and isinstance(calibration_dataset, Dataset)
                 and "caption" in calibration_dataset.column_names
@@ -1428,8 +1430,7 @@ class OVQuantizer(OptimumQuantizer):
                 calibration_dataset = calibration_dataset.select_columns(["caption"])
 
             if (
-                is_diffusers_available()
-                and isinstance(self.model, OVDiffusionPipeline)
+                _is_diffusion_pipeline(self.model)
                 and isinstance(calibration_dataset, list)
                 and all(isinstance(it, str) for it in calibration_dataset)
             ):
@@ -1682,7 +1683,7 @@ class OVQuantizer(OptimumQuantizer):
                     #
                     # Hybrid quantization
                     #
-                    if is_diffusers_available() and isinstance(self.model, OVDiffusionPipeline):
+                    if _is_diffusion_pipeline(self.model):
                         # Apply hybrid quantization to diffusion model
                         diffusion_model_name = "unet" if "unet" in self.model.components else "transformer"
                         diffusion_model = getattr(self.model, diffusion_model_name).model
@@ -1706,7 +1707,7 @@ class OVQuantizer(OptimumQuantizer):
                     #
                     # Full & Mixed quantization
                     #
-                    if is_diffusers_available() and isinstance(self.model, OVDiffusionPipeline):
+                    if _is_diffusion_pipeline(self.model):
                         if isinstance(quantization_config, OVMixedQuantizationConfig):
                             raise NotImplementedError("Mixed precision quantization isn't supported for diffusers.")
                         diffusion_model_name = "unet" if "unet" in self.model.components else "transformer"

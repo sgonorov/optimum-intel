@@ -14,6 +14,7 @@
 
 import copy
 import gc
+import importlib.util
 import os
 import subprocess
 import unittest
@@ -32,6 +33,7 @@ from PIL import Image
 from transformers import (
     AutoConfig,
     AutoImageProcessor,
+    AutoModel,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoModelForSeq2SeqLM,
@@ -48,6 +50,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 from transformers.testing_utils import slow
 from transformers.utils import http_user_agent
 from utils_tests import (
+    _ARCHITECTURES_TO_EXPECTED_INT8,
     F32_CONFIG,
     GEMMA4_MTP_MODELS,
     MODEL_NAMES,
@@ -63,6 +66,7 @@ from utils_tests import (
 )
 
 from optimum.exporters.openvino import main_export
+from optimum.exporters.openvino.convert import _prepare_minicpmo_speech_output
 from optimum.exporters.openvino.stateful import model_has_state
 from optimum.exporters.openvino.utils import ONNX_SUPPORTED_ARCHITECTURES
 from optimum.exporters.tasks import TasksManager
@@ -86,6 +90,7 @@ from optimum.intel.openvino.modeling_visual_language import (
     MODEL_TYPE_TO_CLS_MAPPING,
     SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING,
     _OVLfm3OmniForCausalLM,
+    _OVMiniCPMOForCausalLM,
     _OVQwen3OmniMoeForCausalLM,
 )
 from optimum.intel.pipelines import pipeline as optimum_pipeline
@@ -1737,6 +1742,140 @@ class OVModelForMultimodalLMIntegrationTest(unittest.TestCase):
         model_id = MODEL_NAMES["llava"]
         with self.assertRaises(ValueError):
             OVModelForMultimodalLM.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
+
+
+@pytest.mark.skipif(
+    not is_model_type_transformers_compatible("minicpmo") or importlib.util.find_spec("stepaudio2") is None,
+    reason="MiniCPM-o speech requires a supported transformers version and the minicpmo-utils package",
+)
+class OVModelForMiniCPMOSpeechIntegrationTest(unittest.TestCase):
+    """Speech input and output of MiniCPM-o 4.5."""
+
+    IR_NAMES = [
+        "language",
+        "text_embeddings",
+        "vision_embeddings",
+        "resampler",
+        "audio_encoder",
+        "tts",
+        "tts_text_embeddings",
+        "tts_audio_embeddings",
+        "tts_projector",
+        "flow_encoder",
+        "flow_estimator",
+        "hift",
+        "speaker_encoder",
+        "speech_code_encoder",
+    ]
+
+    def test_compare_to_transformers(self):
+        model_id = MODEL_NAMES["minicpmo_4_5"]
+        processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        rng = np.random.default_rng(SEED)
+        audio = (0.1 * rng.standard_normal(32000)).astype(np.float32)
+        image = Image.fromarray(rng.integers(0, 255, (64, 64, 3), dtype=np.uint8))
+
+        model = OVModelForMultimodalLM.from_pretrained(
+            model_id, export=True, trust_remote_code=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        self.assertIsInstance(model._inner, _OVMiniCPMOForCausalLM)
+        for name in self.IR_NAMES:
+            self.assertTrue((model.model_save_dir / f"openvino_{name}_model.xml").is_file(), name)
+
+        inputs = model.preprocess_inputs(text="Describe", image=image, audio=audio, processor=processor)
+        prompt_length = inputs["input_ids"].shape[1]
+        # unlike MiniCPM-o 2.6, the prompt of 4.5 has no parentheses around the image
+        self.assertNotIn("(<image_id>", processor.tokenizer.decode(inputs["input_ids"][0]))
+        sequences = model.generate(**inputs, max_new_tokens=8, do_sample=False, repetition_penalty=1.0)
+
+        transformers_model = AutoModel.from_pretrained(
+            model_id, trust_remote_code=True, torch_dtype=torch.float32
+        ).eval()
+        with torch.no_grad():
+            data = dict(inputs)
+            embeds, _ = transformers_model.get_vllm_embedding(data)
+            embeds = transformers_model.get_omni_embedding(data, embeds, chunk_length=1.0)
+            expected = transformers_model.llm.generate(
+                inputs_embeds=embeds,
+                attention_mask=torch.ones(embeds.shape[:2], dtype=torch.long),
+                max_new_tokens=8,
+                do_sample=False,
+                repetition_penalty=1.0,
+                pad_token_id=0,
+            )
+        self.assertEqual(sequences[0, prompt_length:].tolist(), expected[0].tolist())
+
+        # greedy audio codes of the TTS at the same conditioning
+        tts = transformers_model.tts
+        tts_inputs = torch.from_numpy(rng.standard_normal((1, 6, tts.config.hidden_size)).astype(np.float32))
+        codes = model._inner.generate_speech_codes(
+            tts_inputs,
+            do_sample=False,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=25,
+            repetition_penalty=1.0,
+            min_new_tokens=8,
+            max_new_tokens=8,
+        )
+        expected_codes, past_key_values = [], None
+        with torch.no_grad():
+            for _ in range(8):
+                output = tts.model(inputs_embeds=tts_inputs, past_key_values=past_key_values, use_cache=True)
+                past_key_values = output.past_key_values
+                logits = tts.head_code[0](output.last_hidden_state[:, -1])
+                logits[:, tts.num_audio_tokens - 1] = -torch.inf
+                code = logits.argmax(-1)
+                expected_codes.append(code.item())
+                tts_inputs = tts.emb_code[0](code)[None]
+        self.assertEqual(codes, expected_codes)
+
+        # one solver step of the vocoder
+        _prepare_minicpmo_speech_output(transformers_model, [processor.tokenizer])
+        flow = transformers_model._ov_vocoder[0]
+        x, mu, cond = (torch.from_numpy(rng.standard_normal((2, 80, 30)).astype(np.float32)) for _ in range(3))
+        mask, t = torch.ones(2, 1, 30), torch.tensor([0.3, 0.3])
+        spks = torch.from_numpy(rng.standard_normal((2, 80)).astype(np.float32))
+        with torch.no_grad():
+            expected_velocity = flow.decoder.estimator(x, mask, mu, t, spks, cond)
+        velocity = model._inner.flow_estimator(x=x, mask=mask, mu=mu, t=t, spks=spks, cond=cond)[0]
+        self.assertTrue(torch.allclose(velocity, expected_velocity, atol=1e-3))
+        del transformers_model
+
+        outputs, waveform = model.generate(
+            **inputs, max_new_tokens=8, do_sample=False, return_audio=True, ref_audio=audio, tts_max_new_tokens=60
+        )
+        self.assertEqual(outputs.shape[0], 1)
+        self.assertEqual(waveform.shape[:2], (1, 1))
+        self.assertTrue(torch.isfinite(waveform).all())
+        self.assertGreater(waveform.std().item(), 0)
+
+        # a long answer, the vocoder used to fail above 2082 mel frames
+        num_frames = 2100
+        spectrum = model._inner.hift(speech_feat=torch.zeros(1, 80, num_frames))[0]
+        self.assertEqual(spectrum.shape[2], num_frames * 120 + 1)
+
+        with TemporaryDirectory() as save_dir:
+            model.save_pretrained(save_dir)
+            reloaded = OVModelForMultimodalLM.from_pretrained(save_dir, trust_remote_code=True, device=OPENVINO_DEVICE)
+            self.assertTrue(reloaded._inner.has_speech_output)
+            del reloaded
+        del model
+        gc.collect()
+
+    def test_int8_export(self):
+        model = OVModelForMultimodalLM.from_pretrained(
+            MODEL_NAMES["minicpmo_4_5"],
+            export=True,
+            load_in_8bit=True,
+            trust_remote_code=True,
+            device=OPENVINO_DEVICE,
+        )
+        for name, ov_model in model.ov_models.items():
+            expected = _ARCHITECTURES_TO_EXPECTED_INT8["minicpmo_4_5"][name]
+            self.assertEqual(get_num_quantized_nodes(ov_model)[1]["int8"], expected, name)
+        del model
+        gc.collect()
 
 
 class OVModelForPix2StructIntegrationTest(OVSeq2SeqTestMixin):
